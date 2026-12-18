@@ -1,0 +1,21 @@
+ROEKELOOS – TIME TO SUFFER | TEKKIT SMP / COMPUTRONICS
+
+1. Stelle ein Computronics Tape Drive neben den Advanced Computer (oder
+   verbinde es per Wired Modem). Lege eine leere 4-Minuten-Kassette ein.
+2. Kopiere time_to_suffer.dfpwm und tape_install.lua auf diesen Computer.
+   In einer lokalen Welt bzw. mit Server-Dateizugriff: Im Weltordner
+   computer/<ID>/ öffnen; die ID zeigt der Befehl id am CC-Computer an.
+   Ohne Dateizugriff: Bitte den Serveradmin, beide Dateien in diesen
+   Computerordner zu legen oder euch einen erlaubten Importweg zu nennen.
+3. Am Minecraft-Computer ausführen: tape_install
+   Das Programm schreibt ab Bandanfang. Bestätige nur bei einer leeren
+   Kassette mit JA. Bei mehreren Laufwerken:
+   tape_install time_to_suffer.dfpwm NAME_DES_TAPE_DRIVE
+4. tape play startet die Musik. tape pause hält sie an.
+   tape rewind spult zurück und tape volume 0.35 setzt die Lautstärke.
+   Das Tape Drive spielt ab, nicht der CC:Tweaked-Speaker.
+
+Ohne Installer: tape write time_to_suffer.dfpwm (mit y bestätigen).
+Die eingebaute Schreibfunktion kann langsamer sein.
+
+Format: DFPWM1a, Mono, 32.768 Hz für das Computronics Tape Drive.
