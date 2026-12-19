@@ -86,8 +86,8 @@ end
 local function main()
     if not args[1] then
         print("tape_video setup")
-        print("tape_video demo [MONITORNAME] [gross]")
-        print('tape_video "https://youtu.be/VIDEO_ID" [MONITORNAME] [gross]')
+        print("tape_video demo [MONITORNAME] [hd|hd10|gross]")
+        print('tape_video "https://youtu.be/VIDEO_ID" [MONITORNAME] [hd|hd10|gross]')
         return
     end
     if not http or not http.get or not http.post then fail("HTTP ist auf diesem Computer deaktiviert.") end
@@ -108,8 +108,10 @@ local function main()
     if type(base) ~= "string" or type(key) ~= "string" then fail("Zuerst tape_video setup ausfuehren.") end
     base = makeUrl(base)
     local name, sizeMode = args[2], args[3] or "normal"
-    if name == "gross" or name == "normal" then sizeMode, name = name, nil end
-    if sizeMode ~= "normal" and sizeMode ~= "gross" then fail("Bildmodus: normal oder gross.") end
+    local accepted = {normal=true,gross=true,hd=true,hd10=true}
+    if accepted[name] then sizeMode, name = name, nil end
+    if not accepted[sizeMode] then fail("Bildmodus: normal, gross, hd oder hd10.") end
+    local hq = sizeMode == "hd" or sizeMode == "hd10"
     local mon, monName = selectMonitor(name)
     if not mon.blit or not mon.getTextScale or not mon.getPaletteColor or not mon.setPaletteColor then
         fail("Dieser Monitor bietet die benoetigten Farb- und Zeichenfunktionen nicht.")
@@ -118,13 +120,24 @@ local function main()
     local tape = peripheral.wrap(DEFAULT_DRIVE)
     if not tape or not tape.isReady() then fail("Leere Kassette in " .. DEFAULT_DRIVE .. " einlegen.") end
     local capacity = tape.getSize()
+    local targetCols,targetRows
+    if hq then
+        local previous = mon.getTextScale()
+        if previous ~= 0.5 then mon.setTextScale(0.5) end
+        local w,h = mon.getSize()
+        if previous ~= 0.5 then mon.setTextScale(previous) end
+        local fit = math.min(math.floor(w/8),math.floor(h/3),20)
+        if fit < 8 then fail("Wand fuer HD zu klein. Verwende gross oder normal.") end
+        targetCols,targetRows=fit*8,fit*3
+        print("HD-Pixel: " .. (targetCols*2) .. "x" .. (targetRows*3) .. " | " .. (sizeMode == "hd" and 20 or 10) .. " FPS Ziel")
+    end
     local mode = args[1] == "demo" and "demo" or "video"
-    local job = request(base, key, "/jobs", {mode=mode, size=sizeMode, url=mode == "video" and args[1] or nil}).job
+    local job = request(base, key, "/jobs", {mode=mode, size=sizeMode, cols=targetCols, rows=targetRows, url=mode == "video" and args[1] or nil}).job
     if type(job) ~= "string" or #job ~= 24 or not job:match("^[0-9a-f]+$") then fail("Ungueltiger Auftrag.") end
     local path = "/job/" .. job
     print("Windows-Bridge bereitet Bild und Ton vor ...")
     local state, lastStage
-    for _ = 1, 400 do
+    for _ = 1, 1200 do
         state = request(base, key, path)
         if state.state ~= "working" then break end
         if type(state.message) == "string" and state.message ~= lastStage then
@@ -135,16 +148,21 @@ local function main()
     if not state or state.state == "working" then fail("Umwandlung dauert zu lange; Windows-Fenster pruefen.") end
     if state.state == "error" then fail(state.message or "Umwandlung fehlgeschlagen.") end
 
-    local limitCols, limitRows = 32,12
-    if sizeMode == "gross" then limitCols, limitRows = 64,24 end
-    if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= 48000 or state.fps ~= 6
-        or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, 5760)
+    local limitCols, limitRows, expectFps = 32,12,6
+    if sizeMode == "gross" then limitCols,limitRows=64,24 end
+    if hq then limitCols,limitRows,expectFps=targetCols,targetRows,(sizeMode == "hd" and 20 or 10) end
+    local prefix = hq and 48 or 0
+    if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= 48000 or state.fps ~= expectFps
+        or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, 960*expectFps)
         or not integer(state.size, 1, 5760000) or not integer(state.video_part_frames, 1, 120)
         or not integer(state.audio_part_bytes, 8192, 400000)
-        or type(state.palette) ~= "table" or #state.palette ~= 16 then
+        or (hq and state.palette_bytes ~= prefix)
+        or (not hq and (type(state.palette) ~= "table" or #state.palette ~= 16)) then
         fail("Die Bridge liefert keine passenden Videodaten. Die neue tape_bridge.py starten.")
     end
-    for i=1,16 do if not integer(state.palette[i], 0, 16777215) then fail("Ungueltige Farbpalette.") end end
+    if not hq then
+        for i=1,16 do if not integer(state.palette[i], 0, 16777215) then fail("Ungueltige Farbpalette.") end end
+    end
     if state.size >= capacity then
         fail(string.format("Band zu klein: Clip %.1f Min., Band ca. %.1f Min. Groesseres Band einlegen.",
             state.size/360000, capacity/360000))
@@ -154,21 +172,24 @@ local function main()
     local rowSize, frameSize = cols * 3, cols * rows * 3
     local partFrames = state.video_part_frames
     local totalParts = math.ceil(state.frames / partFrames)
+    local preloaded=math.min(hq and 5 or 2,totalParts)
     local buffer, audio = {}, {}
     local function fetchPart(part)
         local amount = math.min(partFrames, state.frames-(part-1)*partFrames)
         local data = request(base,key,path .. "/video/" .. part,nil,true)
-        if #data ~= amount * frameSize then fail("Bildteil " .. part .. " unvollstaendig.") end
-        for line=0,amount * rows - 1 do
-            local i = line * rowSize + 1
-            if not data:sub(i + cols, i + rowSize - 1):match("^[0-9a-f]+$") then
-                fail("Ungueltige Videofarben in Bildteil " .. part .. ".")
+        if #data ~= prefix + amount * frameSize then fail("Bildteil " .. part .. " unvollstaendig.") end
+        if not hq then
+            for line=0,amount * rows - 1 do
+                local i = line * rowSize + 1
+                if not data:sub(i + cols, i + rowSize - 1):match("^[0-9a-f]+$") then
+                    fail("Ungueltige Videofarben in Bildteil " .. part .. ".")
+                end
             end
         end
         return data
     end
     print("Puffere den Anfang und lade den ganzen Ton ...")
-    for p=1,math.min(2,totalParts) do buffer[p] = fetchPart(p) end
+    for p=1,preloaded do buffer[p] = fetchPart(p) end
     for p=1,math.ceil(state.size/state.audio_part_bytes) do
         local data = request(base,key,path .. "/audio/" .. p,nil,true)
         local size = math.min(state.audio_part_bytes,state.size-(p-1)*state.audio_part_bytes)
@@ -199,7 +220,7 @@ local function main()
     end
     local success, issue = pcall(function()
         local w,h
-        for _, scale in ipairs({3,2.5,2,1.5,1,0.5}) do
+        for _, scale in ipairs(hq and {0.5} or {3,2.5,2,1.5,1,0.5}) do
             mon.setTextScale(scale)
             w,h = mon.getSize()
             if w >= cols and h >= rows then break end
@@ -208,7 +229,14 @@ local function main()
             fail("Monitor zu klein: " .. w .. "x" .. h .. " Textfelder. Brauche mindestens " .. cols .. "x" .. rows .. ".")
         end
         local x,y = math.floor((w-cols)/2)+1, math.floor((h-rows)/2)+1
-        local currentPart, bufferError = 1, nil
+        local currentPart, bufferError, palettePart = 1, nil, nil
+        local activePalette, savedRows = {}, {}
+        local function applyColor(i,rgb)
+            if activePalette[i] ~= rgb then
+                mon.setPaletteColor(2^i,rgb)
+                activePalette[i] = rgb
+            end
+        end
         local function draw(frame)
             local part = math.floor((frame - 1) / partFrames) + 1
             local pic = buffer[part]
@@ -217,11 +245,22 @@ local function main()
                 for n=currentPart,part-1 do buffer[n] = nil end
                 currentPart = part
             end
-            local offset = ((frame - 1) % partFrames) * frameSize
+            if hq and part ~= palettePart then
+                for n=0,15 do
+                    local r,g,b=pic:byte(n*3+1,n*3+3)
+                    applyColor(n,r*65536+g*256+b)
+                end
+                palettePart=part
+            end
+            local offset = prefix + ((frame - 1) % partFrames) * frameSize
             for r=0,rows-1 do
                 local i = offset + r * rowSize + 1
-                mon.setCursorPos(x,y+r)
-                mon.blit(pic:sub(i,i+cols-1), pic:sub(i+cols,i+cols*2-1), pic:sub(i+cols*2,i+rowSize-1))
+                local line=pic:sub(i,i+rowSize-1)
+                if line ~= savedRows[r] then
+                    mon.setCursorPos(x,y+r)
+                    mon.blit(line:sub(1,cols),line:sub(cols+1,cols*2),line:sub(cols*2+1))
+                    savedRows[r]=line
+                end
             end
         end
         print("Schreibe Ton auf die Kassette ...")
@@ -248,7 +287,7 @@ local function main()
         tape.setLabel(title)
         expectedLabel = title
 
-        for i=0,15 do mon.setPaletteColor(2^i,state.palette[i+1]) end
+        if not hq then for i=0,15 do applyColor(i,state.palette[i+1]) end end
         mon.setBackgroundColor(1) -- entry zero is black in this clip's palette
         mon.clear()
         cleared = true
@@ -261,14 +300,14 @@ local function main()
             local duration = math.max(state.frames / fps,state.size / 6000)
             while os.clock() - start < duration do
                 if not sameTape() or (tape.getState and tape.getState() ~= "PLAYING") then break end
-                local frame = math.min(state.frames,math.floor((os.clock()-start)*fps)+1)
+                local frame = math.min(state.frames,math.floor((os.clock()-start)*fps+0.000001)+1)
                 if last ~= frame then draw(frame); last = frame end
                 sleep(0.05)
             end
         end
         local function prefetch()
-            for n=3,totalParts do
-                while n > currentPart + 2 do sleep(0.3) end
+            for n=preloaded+1,totalParts do
+                while n > currentPart + (hq and 5 or 2) do sleep(0.3) end
                 for attempt=1,3 do
                     local ok, result = pcall(fetchPart,n)
                     if ok then buffer[n]=result; break end
@@ -280,7 +319,7 @@ local function main()
             end
             while true do sleep(1) end
         end
-        if totalParts > 2 then parallel.waitForAny(playback,prefetch) else playback() end
+        if totalParts > preloaded then parallel.waitForAny(playback,prefetch) else playback() end
     end)
     if playing or didWrite then
         pcall(function() if sameTape() then tape.stop(); tape.seek(-capacity) end end)
