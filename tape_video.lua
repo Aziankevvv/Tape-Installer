@@ -4,6 +4,7 @@ local args = {...}
 local DEFAULT_DRIVE = "tape_drive_19"
 local BASE_SETTING = "tape_youtube.bridge"
 local KEY_SETTING = "tape_youtube.key"
+local VIDEO_RATE, BYTES_PER_SECOND, MAX_SECONDS = 96000, 12000, 3600
 
 local function fail(message)
     error(message, 0)
@@ -137,7 +138,7 @@ local function main()
     local path = "/job/" .. job
     print("Windows-Bridge bereitet Bild und Ton vor ...")
     local state, lastStage
-    for _ = 1, 1200 do
+    for _ = 1, 5100 do
         state = request(base, key, path)
         if state.state ~= "working" then break end
         if type(state.message) == "string" and state.message ~= lastStage then
@@ -151,21 +152,17 @@ local function main()
     local limitCols, limitRows, expectFps = 32,12,6
     if sizeMode == "gross" then limitCols,limitRows=64,24 end
     if hq then limitCols,limitRows,expectFps=targetCols,targetRows,(sizeMode == "hd" and 20 or 10) end
-    local prefix = hq and 48 or 0
-    if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= 48000 or state.fps ~= expectFps
-        or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, 960*expectFps)
-        or not integer(state.size, 1, 5760000) or not integer(state.video_part_frames, 1, 120)
+    local prefix = 48
+    if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= VIDEO_RATE or state.fps ~= expectFps
+        or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, MAX_SECONDS*expectFps)
+        or not integer(state.size, 1, MAX_SECONDS*BYTES_PER_SECOND) or not integer(state.video_part_frames, 1, 120)
         or not integer(state.audio_part_bytes, 8192, 400000)
-        or (hq and state.palette_bytes ~= prefix)
-        or (not hq and (type(state.palette) ~= "table" or #state.palette ~= 16)) then
-        fail("Die Bridge liefert keine passenden Videodaten. Die neue tape_bridge.py starten.")
-    end
-    if not hq then
-        for i=1,16 do if not integer(state.palette[i], 0, 16777215) then fail("Ungueltige Farbpalette.") end end
+        or state.palette_bytes ~= prefix then
+        fail("Die Bridge liefert keine passenden Videodaten. Die neue 96-kHz-tape_bridge.py starten.")
     end
     if state.size >= capacity then
         fail(string.format("Band zu klein: Clip %.1f Min., Band ca. %.1f Min. Groesseres Band einlegen.",
-            state.size/360000, capacity/360000))
+            state.size/(60*BYTES_PER_SECOND), capacity/(60*BYTES_PER_SECOND)))
     end
 
     local cols, rows, fps = state.cols, state.rows, state.fps
@@ -173,7 +170,7 @@ local function main()
     local partFrames = state.video_part_frames
     local totalParts = math.ceil(state.frames / partFrames)
     local preloaded=math.min(hq and 5 or 2,totalParts)
-    local buffer, audio = {}, {}
+    local buffer = {}
     local function fetchPart(part)
         local amount = math.min(partFrames, state.frames-(part-1)*partFrames)
         local data = request(base,key,path .. "/video/" .. part,nil,true)
@@ -188,24 +185,31 @@ local function main()
         end
         return data
     end
-    print("Puffere den Anfang und lade den ganzen Ton ...")
-    for p=1,preloaded do buffer[p] = fetchPart(p) end
-    for p=1,math.ceil(state.size/state.audio_part_bytes) do
-        local data = request(base,key,path .. "/audio/" .. p,nil,true)
-        local size = math.min(state.audio_part_bytes,state.size-(p-1)*state.audio_part_bytes)
-        if #data ~= size then fail("Ton unvollstaendig. Die Kassette wurde nicht beschrieben.") end
-        audio[p] = data
+    local function getAudio(p)
+        local expected = math.min(state.audio_part_bytes,state.size-(p-1)*state.audio_part_bytes)
+        local lastError
+        for attempt=1,3 do
+            local ok,data=pcall(request,base,key,path .. "/audio/" .. p,nil,true)
+            if ok and #data == expected then return data end
+            if not ok and tostring(data):find("Terminated",1,true) then error(data,0) end
+            lastError = ok and "Laenge stimmt nicht" or tostring(data)
+            if attempt < 3 then sleep(0.5) end
+        end
+        fail("Tonabschnitt " .. p .. " konnte nicht geladen werden: " .. lastError)
     end
+    print("Puffere den Videoanfang und pruefe den ersten Tonabschnitt ...")
+    for p=1,preloaded do buffer[p] = fetchPart(p) end
+    local firstAudioPart = getAudio(1)
     local sample = math.min(16,state.size)
-    local firstAudio = audio[1]:sub(1,sample)
-    local tail = audio[#audio]
-    if #tail < sample and #audio > 1 then tail = audio[#audio-1]:sub(-sample) .. tail end
-    local lastAudio = tail:sub(-sample)
+    local firstAudio = firstAudioPart:sub(1,sample)
+    local lastAudio = ""
+    local audioParts = math.ceil(state.size/state.audio_part_bytes)
     local title = tostring(state.title or "Tekkit Video"):gsub("[%z\1-\31\127-\255]", ""):sub(1,75)
     if title == "" then title = "Tekkit Video" end
-    print("Clip: " .. title .. " (" .. math.ceil(state.frames / fps) .. " s)")
+    local seconds=math.ceil(state.frames/fps)
+    print(string.format("Clip: %s (%d:%02d, 96 kHz)",title,math.floor(seconds/60),seconds%60))
     print("Monitor: " .. monName .. " | Ton: " .. DEFAULT_DRIVE)
-    print("Nur leere Kassette verwenden; Monitor wird fuer den Test geleert.")
+    print("Nur leere Kassette verwenden. Band waehrend des Schreibens nicht wechseln.")
     if ask("Schreiben und abspielen? JA tippen: "):upper() ~= "JA" then print("Abgebrochen. Nichts geschrieben."); return end
     if not tape.isReady() or tape.getSize() ~= capacity then fail("Die Kassette hat sich geaendert. Neu starten.") end
 
@@ -214,7 +218,12 @@ local function main()
     for i=0,15 do oldPalette[i] = {mon.getPaletteColor(2^i)} end
     local oldLabel = tape.getLabel()
     local expectedLabel = oldLabel
-    local didWrite, playing, cleared = false, false, false
+    local didWrite, playing, cleared, changedSpeed = false, false, false, false
+    local previousSpeed=1
+    if tape.getSpeed then
+        local ok,s=pcall(tape.getSpeed)
+        if ok and type(s)=="number" and s>=0.25 and s<=2 then previousSpeed=s end
+    end
     local function sameTape()
         return tape.isReady() and tape.getSize() == capacity and tape.getLabel() == expectedLabel
     end
@@ -245,7 +254,7 @@ local function main()
                 for n=currentPart,part-1 do buffer[n] = nil end
                 currentPart = part
             end
-            if hq and part ~= palettePart then
+            if part ~= palettePart then
                 for n=0,15 do
                     local r,g,b=pic:byte(n*3+1,n*3+3)
                     applyColor(n,r*65536+g*256+b)
@@ -263,19 +272,25 @@ local function main()
                 end
             end
         end
-        print("Schreibe Ton auf die Kassette ...")
+        print("Schreibe 96-kHz-Ton abschnittsweise auf die Kassette ...")
         tape.stop()
         tape.seek(-capacity)
-        for j,data in ipairs(audio) do
-            for pos=1,#data,4096 do
+        tape.setLabel("[96k unvollstaendig]")
+        expectedLabel = "[96k unvollstaendig]"
+        for j=1,audioParts do
+            local data=j==1 and firstAudioPart or getAudio(j)
+            firstAudioPart=nil
+            lastAudio=(lastAudio .. data:sub(-sample)):sub(-sample)
+            for pos=1,#data,16384 do
                 if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
-                didWrite = true
-                tape.write(data:sub(pos,pos+4095))
+                didWrite=true
+                tape.write(data:sub(pos,pos+16383))
                 sleep(0)
             end
-            if #audio > 2 and (j == #audio or j % 3 == 0) then print(math.floor(100*j/#audio) .. "%") end
+            if audioParts > 2 and (j == audioParts or j % 3 == 0) then
+                print(math.floor(100*j/audioParts) .. "% Ton geschrieben")
+            end
         end
-        audio = nil
         if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
         tape.seek(-capacity)
         if tape.read(sample) ~= firstAudio then fail("Bandpruefung am Anfang fehlgeschlagen.") end
@@ -283,21 +298,21 @@ local function main()
         tape.seek(state.size-sample)
         if tape.read(sample) ~= lastAudio then fail("Bandpruefung am Ende fehlgeschlagen.") end
         tape.seek(-capacity)
-        tape.setSpeed(1)
-        tape.setLabel(title)
-        expectedLabel = title
+        expectedLabel=("[96k] " .. title):sub(1,75)
+        tape.setLabel(expectedLabel)
 
-        if not hq then for i=0,15 do applyColor(i,state.palette[i+1]) end end
         mon.setBackgroundColor(1) -- entry zero is black in this clip's palette
         mon.clear()
         cleared = true
         draw(1)
         print("Spielt. Strg+T gedrueckt halten zum Stoppen.")
         local function playback()
+            tape.setSpeed(VIDEO_RATE/48000)
+            changedSpeed=true
             playing = true
             tape.play()
             local start, last = os.clock(), 1
-            local duration = math.max(state.frames / fps,state.size / 6000)
+            local duration = math.max(state.frames / fps,state.size / BYTES_PER_SECOND)
             while os.clock() - start < duration do
                 if not sameTape() or (tape.getState and tape.getState() ~= "PLAYING") then break end
                 local frame = math.min(state.frames,math.floor((os.clock()-start)*fps+0.000001)+1)
@@ -310,7 +325,7 @@ local function main()
                 while n > currentPart + (hq and 5 or 2) do sleep(0.3) end
                 for attempt=1,3 do
                     local ok, result = pcall(fetchPart,n)
-                    if ok then buffer[n]=result; break end
+                    if ok then buffer[n]=result; bufferError=nil; break end
                     if tostring(result):find("Terminated",1,true) then error(result,0) end
                     bufferError = "Video-Nachladen fehlgeschlagen: " .. tostring(result)
                     sleep(0.5)
@@ -324,6 +339,7 @@ local function main()
     if playing or didWrite then
         pcall(function() if sameTape() then tape.stop(); tape.seek(-capacity) end end)
     end
+    if changedSpeed then pcall(tape.setSpeed,previousSpeed) end
     pcall(function()
         for i=0,15 do mon.setPaletteColor(2^i,table.unpack(oldPalette[i])) end
         mon.setTextScale(oldScale)
