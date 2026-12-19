@@ -2,12 +2,16 @@
 -- Companion to tape_install. Never writes audio or changes a cassette label.
 local args = {...}
 local config = "/tape_swap.cfg"
+local lightConfig = "/tape_swap_lights.cfg"
+local lightEvent = "rouge_tape_lights_stop"
+local sides = {left=true,right=true,back=true,front=true,top=true,bottom=true}
 local function fail(msg) error(msg, 0) end
 local function help()
   print("tape_swap config KISTE LAUFWERK")
   print("tape_swap check | list | eject")
   print("tape_swap SLOT")
   print("tape_swap       (Auswahlmenue)")
+  print("tape_swap lights SEITE [BPM] | lights off")
 end
 local command = args[1]
 if command == "help" then help(); return end
@@ -63,7 +67,101 @@ local function storedName(chest, slot)
   end
   return "Kassette"
 end
+local function getLightConfig()
+  local f = fs.open(lightConfig, "r")
+  if not f then return end
+  local side, bpm = f.readLine(), tonumber(f.readLine())
+  f.close()
+  if sides[side] and bpm and bpm >= 30 and bpm <= 240 then return side, bpm end
+end
+
+local function stopLights(side)
+  os.queueEvent(lightEvent, side)
+  redstone.setBundledOutput(side, 0)
+end
+
+local function watchLights(side, bpm, name)
+  if not sides[side] or not bpm or bpm ~= bpm or bpm < 30 or bpm > 240 or not name then
+    fail("Ungueltige Lichtkonfiguration.")
+  end
+  local channels = {colors.red, colors.cyan, colors.blue, colors.green, colors.white, colors.magenta}
+  local function playing()
+    local ok, value = pcall(function()
+      local drive = peripheral.wrap(name)
+      if not drive or not drive.getState or not drive.isReady() then return false end
+      if tostring(drive.getState()):lower() ~= "playing" then return false end
+      return not drive.isEnd or not drive.isEnd()
+    end)
+    return ok and value
+  end
+  local timer = os.startTimer(0.1)
+  -- A new watcher replaces any previous one on this side, and stops the old standalone show.
+  os.queueEvent(lightEvent, side, timer)
+  os.queueEvent("rouge_disco_stop", side)
+  local function loop()
+    while true do
+      local event, value, caller = os.pullEventRaw()
+      if event == "terminate" or (event == lightEvent and value == side and caller ~= timer) then
+        return
+      end
+      if event == "timer" and value == timer then break end
+    end
+    local output, started = 0, nil
+    redstone.setBundledOutput(side, 0)
+    while true do
+      local now = os.clock()
+      local desired = 0
+      if playing() then
+        started = started or now
+        desired = channels[math.floor((now - started) * bpm / 60) % #channels + 1]
+      else
+        started = nil
+      end
+      if desired ~= output then
+        redstone.setBundledOutput(side, desired)
+        output = desired
+      end
+      local step = os.startTimer(0.1)
+      while true do
+        local event, value = os.pullEventRaw()
+        if event == "terminate" or (event == lightEvent and value == side) then return end
+        if event == "timer" and value == step then break end
+      end
+    end
+  end
+  local ok, err = pcall(loop)
+  redstone.setBundledOutput(side, 0)
+  if not ok then fail(err) end
+end
+
+local function startLights(driveName, drive)
+  local side, bpm = getLightConfig()
+  if not side then return end
+  if type(drive.getState) ~= "function" then
+    print("Licht nicht gestartet: Tape Drive meldet keinen Wiedergabestatus.")
+    return
+  end
+  if not shell.openTab then
+    print("Automatisches Licht benoetigt den Advanced Computer mit Multishell.")
+    return
+  end
+  local program = shell.getRunningProgram()
+  if program:sub(1,1) ~= "/" then program = "/" .. program end
+  local ok, tab = pcall(shell.openTab, program, "_lights", side, tostring(bpm), driveName)
+  if not ok or not tab then print("Licht-Tab konnte nicht gestartet werden.") end
+end
+
 local function main()
+  if command == "_lights" then
+    watchLights(args[2], tonumber(args[3]), args[4])
+    return
+  end
+  if command == "lights" and args[2] == "off" then
+    local side = getLightConfig()
+    if side then stopLights(side); fs.delete(lightConfig) end
+    print("Disco-Licht deaktiviert.")
+    return
+  end
   if command == "config" then
     openDevices(args[2], args[3])
     local f = assert(fs.open(config, "w"))
@@ -76,6 +174,21 @@ local function main()
   local chestName, driveName = f.readLine(), f.readLine()
   f.close()
   local chest, drive = openDevices(chestName, driveName)
+  if command == "lights" then
+    local side, bpm = args[2], (args[3] and tonumber(args[3]) or (not args[3] and 150))
+    if not sides[side] or not bpm or bpm ~= bpm or bpm < 30 or bpm > 240 then
+      fail("Beispiel: tape_swap lights left 150 (Tempo: 30-240 BPM)")
+    end
+    if not shell.openTab then fail("Automatisches Licht benoetigt einen Advanced Computer mit Multishell.") end
+    if type(drive.getState) ~= "function" then fail("Das Tape Drive meldet keinen Wiedergabestatus (getState fehlt).") end
+    local oldSide = getLightConfig()
+    if oldSide and oldSide ~= side then stopLights(oldSide) end
+    local light = assert(fs.open(lightConfig, "w"))
+    light.writeLine(side); light.writeLine(tostring(bpm)); light.close()
+    print("Licht an " .. side .. " gespeichert: " .. bpm .. " BPM.")
+    startLights(driveName, drive)
+    return
+  end
   if command == "check" then
     print("Kiste: " .. chestName .. " (" .. chest.size() .. " Slots)")
     print("Laufwerk: " .. driveName)
@@ -145,6 +258,7 @@ local function main()
   drive.seek(-drive.getSize())
   if drive.play() == false then return fail("Kassette eingelegt, Wiedergabe nicht gestartet. Taste am Laufwerk pruefen.") end
   print("Spielt: " .. tapeName(drive))
+  startLights(driveName, drive)
 end
 local ok, message = pcall(main)
 if not ok then
