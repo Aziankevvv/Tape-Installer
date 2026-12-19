@@ -1,5 +1,5 @@
 -- Tekkit SMP / CC:Tweaked 1.89 / Computronics.
--- Videotest fuer einen separaten Advanced Monitor und tape_drive_19.
+-- Langvideo-Player fuer einen separaten Advanced Monitor und tape_drive_19.
 local args = {...}
 local DEFAULT_DRIVE = "tape_drive_19"
 local BASE_SETTING = "tape_youtube.bridge"
@@ -86,8 +86,8 @@ end
 local function main()
     if not args[1] then
         print("tape_video setup")
-        print("tape_video demo [MONITORNAME]")
-        print('tape_video "https://youtu.be/VIDEO_ID" [MONITORNAME]')
+        print("tape_video demo [MONITORNAME] [gross]")
+        print('tape_video "https://youtu.be/VIDEO_ID" [MONITORNAME] [gross]')
         return
     end
     if not http or not http.get or not http.post then fail("HTTP ist auf diesem Computer deaktiviert.") end
@@ -107,7 +107,10 @@ local function main()
     local base, key = settings.get(BASE_SETTING), settings.get(KEY_SETTING)
     if type(base) ~= "string" or type(key) ~= "string" then fail("Zuerst tape_video setup ausfuehren.") end
     base = makeUrl(base)
-    local mon, monName = selectMonitor(args[2])
+    local name, sizeMode = args[2], args[3] or "normal"
+    if name == "gross" or name == "normal" then sizeMode, name = name, nil end
+    if sizeMode ~= "normal" and sizeMode ~= "gross" then fail("Bildmodus: normal oder gross.") end
+    local mon, monName = selectMonitor(name)
     if not mon.blit or not mon.getTextScale or not mon.getPaletteColor or not mon.setPaletteColor then
         fail("Dieser Monitor bietet die benoetigten Farb- und Zeichenfunktionen nicht.")
     end
@@ -116,41 +119,67 @@ local function main()
     if not tape or not tape.isReady() then fail("Leere Kassette in " .. DEFAULT_DRIVE .. " einlegen.") end
     local capacity = tape.getSize()
     local mode = args[1] == "demo" and "demo" or "video"
-    local job = request(base, key, "/jobs", {mode=mode, url=mode == "video" and args[1] or nil}).job
+    local job = request(base, key, "/jobs", {mode=mode, size=sizeMode, url=mode == "video" and args[1] or nil}).job
     if type(job) ~= "string" or #job ~= 24 or not job:match("^[0-9a-f]+$") then fail("Ungueltiger Auftrag.") end
     local path = "/job/" .. job
     print("Windows-Bridge bereitet Bild und Ton vor ...")
-    local state
-    for _ = 1, 120 do
+    local state, lastStage
+    for _ = 1, 400 do
         state = request(base, key, path)
         if state.state ~= "working" then break end
+        if type(state.message) == "string" and state.message ~= lastStage then
+            print(state.message); lastStage = state.message
+        end
         sleep(2)
     end
     if not state or state.state == "working" then fail("Umwandlung dauert zu lange; Windows-Fenster pruefen.") end
     if state.state == "error" then fail(state.message or "Umwandlung fehlgeschlagen.") end
 
+    local limitCols, limitRows = 32,12
+    if sizeMode == "gross" then limitCols, limitRows = 64,24 end
     if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= 48000 or state.fps ~= 6
-        or state.cols ~= 32 or state.rows ~= 12 or not integer(state.frames, 1, 180)
-        or not integer(state.size, 1, 180000) or type(state.palette) ~= "table" or #state.palette ~= 16 then
-        fail("Die Bridge liefert keine passenden Videodaten. Neue tape_bridge.py starten.")
+        or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, 5760)
+        or not integer(state.size, 1, 5760000) or not integer(state.video_part_frames, 1, 120)
+        or not integer(state.audio_part_bytes, 8192, 400000)
+        or type(state.palette) ~= "table" or #state.palette ~= 16 then
+        fail("Die Bridge liefert keine passenden Videodaten. Die neue tape_bridge.py starten.")
     end
     for i=1,16 do if not integer(state.palette[i], 0, 16777215) then fail("Ungueltige Farbpalette.") end end
-    if state.size >= capacity then fail("Tonspur passt nicht auf diese Kassette.") end
+    if state.size >= capacity then
+        fail(string.format("Band zu klein: Clip %.1f Min., Band ca. %.1f Min. Groesseres Band einlegen.",
+            state.size/360000, capacity/360000))
+    end
+
     local cols, rows, fps = state.cols, state.rows, state.fps
     local rowSize, frameSize = cols * 3, cols * rows * 3
-    print("Empfange Bild und Ton vollstaendig ...")
-    local picture = request(base, key, path .. "/video", nil, true)
-    local audio = request(base, key, path .. "/audio", nil, true)
-    if #picture ~= frameSize * state.frames or #audio ~= state.size then
-        fail("Download unvollstaendig. Die Kassette wurde nicht beschrieben.")
-    end
-    -- Screen rows are checked before touching the cassette.
-    for j=0,state.frames * rows - 1 do
-        local i = j * rowSize + 1
-        if not picture:sub(i + cols, i + rowSize - 1):match("^[0-9a-f]+$") then
-            fail("Ungueltige Videofarben. Die Kassette wurde nicht beschrieben.")
+    local partFrames = state.video_part_frames
+    local totalParts = math.ceil(state.frames / partFrames)
+    local buffer, audio = {}, {}
+    local function fetchPart(part)
+        local amount = math.min(partFrames, state.frames-(part-1)*partFrames)
+        local data = request(base,key,path .. "/video/" .. part,nil,true)
+        if #data ~= amount * frameSize then fail("Bildteil " .. part .. " unvollstaendig.") end
+        for line=0,amount * rows - 1 do
+            local i = line * rowSize + 1
+            if not data:sub(i + cols, i + rowSize - 1):match("^[0-9a-f]+$") then
+                fail("Ungueltige Videofarben in Bildteil " .. part .. ".")
+            end
         end
+        return data
     end
+    print("Puffere den Anfang und lade den ganzen Ton ...")
+    for p=1,math.min(2,totalParts) do buffer[p] = fetchPart(p) end
+    for p=1,math.ceil(state.size/state.audio_part_bytes) do
+        local data = request(base,key,path .. "/audio/" .. p,nil,true)
+        local size = math.min(state.audio_part_bytes,state.size-(p-1)*state.audio_part_bytes)
+        if #data ~= size then fail("Ton unvollstaendig. Die Kassette wurde nicht beschrieben.") end
+        audio[p] = data
+    end
+    local sample = math.min(16,state.size)
+    local firstAudio = audio[1]:sub(1,sample)
+    local tail = audio[#audio]
+    if #tail < sample and #audio > 1 then tail = audio[#audio-1]:sub(-sample) .. tail end
+    local lastAudio = tail:sub(-sample)
     local title = tostring(state.title or "Tekkit Video"):gsub("[%z\1-\31\127-\255]", ""):sub(1,75)
     if title == "" then title = "Tekkit Video" end
     print("Clip: " .. title .. " (" .. math.ceil(state.frames / fps) .. " s)")
@@ -176,33 +205,44 @@ local function main()
             if w >= cols and h >= rows then break end
         end
         if w < cols or h < rows then
-            fail("Monitor zu klein: " .. w .. "x" .. h .. " Textfelder. Brauche mindestens 32x12.")
+            fail("Monitor zu klein: " .. w .. "x" .. h .. " Textfelder. Brauche mindestens " .. cols .. "x" .. rows .. ".")
         end
         local x,y = math.floor((w-cols)/2)+1, math.floor((h-rows)/2)+1
+        local currentPart, bufferError = 1, nil
         local function draw(frame)
-            local offset = (frame - 1) * frameSize
+            local part = math.floor((frame - 1) / partFrames) + 1
+            local pic = buffer[part]
+            if not pic then fail(bufferError or ("Keine Videodaten fuer Abschnitt " .. part .. ". Tunnel pruefen.")) end
+            if part > currentPart then
+                for n=currentPart,part-1 do buffer[n] = nil end
+                currentPart = part
+            end
+            local offset = ((frame - 1) % partFrames) * frameSize
             for r=0,rows-1 do
                 local i = offset + r * rowSize + 1
                 mon.setCursorPos(x,y+r)
-                mon.blit(picture:sub(i,i+cols-1), picture:sub(i+cols,i+cols*2-1), picture:sub(i+cols*2,i+rowSize-1))
+                mon.blit(pic:sub(i,i+cols-1), pic:sub(i+cols,i+cols*2-1), pic:sub(i+cols*2,i+rowSize-1))
             end
         end
         print("Schreibe Ton auf die Kassette ...")
         tape.stop()
         tape.seek(-capacity)
-        for pos=1,#audio,4096 do
-            if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
-            didWrite = true
-            tape.write(audio:sub(pos,pos+4095))
-            sleep(0)
+        for j,data in ipairs(audio) do
+            for pos=1,#data,4096 do
+                if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
+                didWrite = true
+                tape.write(data:sub(pos,pos+4095))
+                sleep(0)
+            end
+            if #audio > 2 and (j == #audio or j % 3 == 0) then print(math.floor(100*j/#audio) .. "%") end
         end
+        audio = nil
         if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
-        local probe = math.min(16,#audio)
         tape.seek(-capacity)
-        if tape.read(probe) ~= audio:sub(1,probe) then fail("Bandpruefung am Anfang fehlgeschlagen.") end
+        if tape.read(sample) ~= firstAudio then fail("Bandpruefung am Anfang fehlgeschlagen.") end
         tape.seek(-capacity)
-        tape.seek(#audio-probe)
-        if tape.read(probe) ~= audio:sub(-probe) then fail("Bandpruefung am Ende fehlgeschlagen.") end
+        tape.seek(state.size-sample)
+        if tape.read(sample) ~= lastAudio then fail("Bandpruefung am Ende fehlgeschlagen.") end
         tape.seek(-capacity)
         tape.setSpeed(1)
         tape.setLabel(title)
@@ -214,16 +254,33 @@ local function main()
         cleared = true
         draw(1)
         print("Spielt. Strg+T gedrueckt halten zum Stoppen.")
-        playing = true
-        tape.play()
-        local start, last = os.clock(), 1
-        local duration = math.max(state.frames / fps,#audio / 6000)
-        while os.clock() - start < duration do
-            if not sameTape() or (tape.getState and tape.getState() ~= "PLAYING") then break end
-            local frame = math.min(state.frames,math.floor((os.clock()-start)*fps)+1)
-            if last ~= frame then draw(frame); last = frame end
-            sleep(0.05)
+        local function playback()
+            playing = true
+            tape.play()
+            local start, last = os.clock(), 1
+            local duration = math.max(state.frames / fps,state.size / 6000)
+            while os.clock() - start < duration do
+                if not sameTape() or (tape.getState and tape.getState() ~= "PLAYING") then break end
+                local frame = math.min(state.frames,math.floor((os.clock()-start)*fps)+1)
+                if last ~= frame then draw(frame); last = frame end
+                sleep(0.05)
+            end
         end
+        local function prefetch()
+            for n=3,totalParts do
+                while n > currentPart + 2 do sleep(0.3) end
+                for attempt=1,3 do
+                    local ok, result = pcall(fetchPart,n)
+                    if ok then buffer[n]=result; break end
+                    if tostring(result):find("Terminated",1,true) then error(result,0) end
+                    bufferError = "Video-Nachladen fehlgeschlagen: " .. tostring(result)
+                    sleep(0.5)
+                end
+                if not buffer[n] then break end
+            end
+            while true do sleep(1) end
+        end
+        if totalParts > 2 then parallel.waitForAny(playback,prefetch) else playback() end
     end)
     if playing or didWrite then
         pcall(function() if sameTape() then tape.stop(); tape.seek(-capacity) end end)
