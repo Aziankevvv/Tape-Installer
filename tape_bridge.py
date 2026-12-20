@@ -242,7 +242,7 @@ def convert_hq(video, size, cols, rows, key, notice):
             else:
                 notice("Lade YouTube fuer die HD-Aufbereitung ...")
                 tl = invoke([
-                    "yt-dlp","--ignore-config","--no-cache-dir","--no-playlist","--no-progress",
+                    "yt-dlp","--cookies-from-browser", "firefox","--ignore-config","--no-cache-dir","--no-playlist","--no-progress",
                     "--no-color","--no-warnings","--encoding","utf-8","--max-filesize","1300M",
                     "--match-filter","!is_live & duration <= 3600","-f","best[height<=480]/best",
                     "-o",str(root/"source.%(ext)s"),"--print","after_move:title","--",
