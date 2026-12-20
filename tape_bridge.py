@@ -17,8 +17,13 @@ from urllib.parse import parse_qs, urlsplit
 PORT = 8765
 MAX_SECONDS = 16 * 60
 MAX_BYTES = 6000 * MAX_SECONDS
-MAX_VIDEO_SECONDS = 3600
+MAX_VIDEO_SECONDS = 60 * 60
 VIDEO_RATE = 96000
+PLAYLIST_LIMIT = 100
+LOCAL_MIX_ID = "TEKKIT_LOCAL_MIX"
+LOCAL_MIX_FILE = Path(__file__).resolve().with_name("mix-links.txt")
+LOCAL_MIX_MAX = 256 * 1024
+USE_FIREFOX_COOKIES = False  # True: existing authenticated Firefox session on this PC
 VIDEO_BYTES_PER_SECOND = VIDEO_RATE // 8
 JOB_TTL = 4 * 3600
 TOKEN = secrets.token_hex(16)
@@ -28,6 +33,7 @@ CACHE = None
 HQ_RATES = {"hd": 20, "hd10": 10}
 JOB_PATH = re.compile(r"/job/([0-9a-f]{24})(?:/(audio|video)(?:/([1-9][0-9]{0,3}))?)?\Z")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
+PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{2,128}\Z")
 
 
 def youtube_id(url):
@@ -58,6 +64,73 @@ def youtube_id(url):
 def invoke(argv, timeout):
     return subprocess.run(argv, shell=False, stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, encoding="utf-8", errors="replace", timeout=timeout, check=True)
+
+
+def playlist_id(url):
+    if not isinstance(url, str) or not 1 <= len(url) <= 1024:
+        raise ValueError("Ungueltige Playlist-Adresse.")
+    p = urlsplit(url.strip())
+    if (p.scheme != "https" or p.username or p.password or p.port
+        or p.hostname not in ("www.youtube.com","youtube.com","m.youtube.com","music.youtube.com","youtu.be")):
+        raise ValueError("Nur YouTube-Playlists per HTTPS.")
+    values = parse_qs(p.query).get("list", [])
+    if len(values) != 1 or not PLAYLIST_ID.fullmatch(values[0]):
+        raise ValueError("Der YouTube-Link braucht eine gueltige list=-Angabe.")
+    return values[0]
+
+
+def auth_args():
+    return ["--cookies-from-browser", "firefox"] if USE_FIREFOX_COOKIES else []
+
+
+class LocalMixError(ValueError):
+    """Short actionable error that may be returned to the authenticated player."""
+
+
+def resolve_local_mix():
+    try:
+        with LOCAL_MIX_FILE.open("rb") as file:
+            data = file.read(LOCAL_MIX_MAX + 1)
+    except FileNotFoundError:
+        raise LocalMixError("mix-links.txt fehlt neben tape_bridge.py auf Windows.") from None
+    except OSError:
+        raise LocalMixError("mix-links.txt konnte nicht gelesen werden.") from None
+    if len(data) > LOCAL_MIX_MAX:
+        raise LocalMixError("mix-links.txt ist zu gross (maximal 256 KiB).")
+    try:
+        # Windows PowerShell redirects with UTF-16 BOM; PowerShell 7 usually uses UTF-8.
+        text = data.decode("utf-16" if data.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig")
+    except UnicodeError:
+        raise LocalMixError("mix-links.txt bitte mit UTF-8 speichern.") from None
+    entries = []
+    for line in text.splitlines():
+        try:
+            entries.append(youtube_id(line.strip()))
+        except ValueError:
+            continue
+        if len(entries) >= PLAYLIST_LIMIT:
+            break
+    if not entries:
+        raise LocalMixError("mix-links.txt enthaelt keine gueltigen YouTube-Links.")
+    return dict(state="ready", mode="playlist", entries=entries, title="Lokale Mix-Liste")
+
+
+def resolve_playlist(pid):
+    if pid == LOCAL_MIX_ID:
+        return resolve_local_mix()
+    result = invoke([
+        "yt-dlp","--ignore-config","--no-cache-dir","--flat-playlist",
+        "--skip-download","--dump-single-json","--no-warnings","--encoding","utf-8",
+        "--playlist-end",str(PLAYLIST_LIMIT),*auth_args(),"--",
+        "https://www.youtube.com/playlist?list="+pid
+    ],120)
+    data = json.loads(result.stdout)
+    entries = [e["id"] for e in data.get("entries", [])[:PLAYLIST_LIMIT]
+               if isinstance(e,dict) and isinstance(e.get("id"),str) and VIDEO_ID.fullmatch(e["id"])]
+    if not entries:
+        raise ValueError("Keine Videos in der Playlist gefunden.")
+    return dict(state="ready", mode="playlist", entries=entries,
+                title=safe_title(data.get("title") or "YouTube-Playlist",pid))
 
 
 def safe_title(title, video):
@@ -242,9 +315,9 @@ def convert_hq(video, size, cols, rows, key, notice):
             else:
                 notice("Lade YouTube fuer die HD-Aufbereitung ...")
                 tl = invoke([
-                    "yt-dlp","--cookies-from-browser", "firefox","--ignore-config","--no-cache-dir","--no-playlist","--no-progress",
-                    "--no-color","--no-warnings","--encoding","utf-8","--max-filesize","1300M",
-                    "--match-filter","!is_live & duration <= 3600","-f","best[height<=480]/best",
+                    "yt-dlp","--ignore-config","--no-cache-dir","--no-playlist","--no-progress",
+                    "--no-color","--no-warnings","--encoding","utf-8","--max-filesize","1300M",*auth_args(),
+                    "--match-filter",f"!is_live & duration <= {MAX_VIDEO_SECONDS}","-f","best[height<=480]/bv[height<=480]+ba/best",
                     "-o",str(root/"source.%(ext)s"),"--print","after_move:title","--",
                     "https://www.youtube.com/watch?v="+video],1800).stdout.strip().splitlines()
                 inputs=list(root.glob("source.*"))
@@ -287,7 +360,10 @@ def run_job(key, video, mode, size, cols, rows):
                 JOBS[key]["updated"] = time.monotonic()
         print(message, flush=True)
     try:
-        if mode == "music":
+        if mode == "playlist":
+            notice("Lese YouTube-Playlist ...")
+            result = resolve_playlist(video)
+        elif mode == "music":
             title, track = convert(video)
             result = dict(state="ready", title=title, size=len(track), rate=48000, audio=track)
         else:
@@ -299,10 +375,10 @@ def run_job(key, video, mode, size, cols, rows):
         result = dict(state="error", message="Zeitlimit beim Download oder bei der Umwandlung erreicht.")
     except (ValueError, OSError) as e:
         print(f"Fehler: {e}", flush=True)
-        message = str(e) if isinstance(e, ValueError) and str(e).startswith("Video braucht") else "Keine passende Datei. Siehe Windows-Fenster."
+        message = str(e) if isinstance(e, LocalMixError) or (isinstance(e, ValueError) and str(e).startswith("Video braucht")) else "Keine passende Datei. Siehe Windows-Fenster."
         result = dict(state="error", message=message)
     with LOCK:
-        JOBS[key] = dict(result, updated=time.monotonic())
+        JOBS[key] = dict(result, updated=time.monotonic(), _request=(mode,video,size,cols,rows))
 
 
 class Bridge(BaseHTTPRequestHandler):
@@ -354,7 +430,7 @@ class Bridge(BaseHTTPRequestHandler):
             asset = job.get(kind+"_path")
             if asset is not None:
                 if not match[3]:
-                    self.json(413,dict(message="60-Minuten-Version von tape_video.lua verwenden."))
+                    self.json(413,dict(message="Neue tape_video.lua aus dem Playlist-Paket verwenden."))
                     return
                 p = int(match[3])
                 if kind == "video":
@@ -386,7 +462,7 @@ class Bridge(BaseHTTPRequestHandler):
                 return
             self.reply(200, content, "application/octet-stream")
         else:
-            self.json(200, {k: v for k, v in job.items() if k not in ("audio", "video", "video_path", "audio_path", "updated")})
+            self.json(200, {k: v for k, v in job.items() if k not in ("audio", "video", "video_path", "audio_path", "updated", "_request")})
 
     def do_POST(self):
         if not self.authorized():
@@ -401,29 +477,39 @@ class Bridge(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             mode = body.get("mode", "music") if isinstance(body, dict) else None
             size = body.get("size", "normal") if isinstance(body, dict) else None
-            if mode not in ("music", "video", "demo") or not isinstance(size, str) or size not in (set(SIZES) | set(HQ_RATES)):
+            if mode not in ("music", "video", "demo", "playlist") or not isinstance(size, str) or size not in (set(SIZES) | set(HQ_RATES)):
                 raise ValueError("Ungueltiger Modus.")
             cols, rows = None, None
             if size in HQ_RATES:
                 cols,rows=body.get("cols"),body.get("rows")
                 if type(cols) is not int or type(rows) is not int or not(64<=cols<=160) or cols%8 or rows!=cols//8*3:
                     raise ValueError("Ungueltige HD-Groesse.")
-            video = None if mode == "demo" else youtube_id(body["url"])
+            video = (None if mode == "demo" else playlist_id(body["url"]) if mode == "playlist" else youtube_id(body["url"]))
         except (ValueError, KeyError, TypeError, TimeoutError):
-            self.json(400, dict(message="Bitte einen einzelnen HTTPS-YouTube-Link angeben."))
+            self.json(400, dict(message="YouTube-HTTPS-Link pruefen; bei Playlist muss list= enthalten sein."))
             return
         now = time.monotonic()
         with LOCK:
             for k, v in list(JOBS.items()):
                 if now - v["updated"] > JOB_TTL:
                     forget(k)
-            if any(j["state"] == "working" for j in JOBS.values()):
+            reuse = next((k for k, j in JOBS.items() if mode == "video"
+                          and j.get("_request") == (mode,video,size,cols,rows)
+                          and j["state"] == "ready" and j["audio_path"].is_file()
+                          and j["video_path"].is_file()), None)
+            if reuse:
+                JOBS[reuse]["updated"] = now
+                key = reuse
+            elif any(j["state"] == "working" for j in JOBS.values()):
                 key = None
             else:
                 while len(JOBS) >= 3:
                     forget(min(JOBS, key=lambda x: JOBS[x]["updated"]))
                 key = secrets.token_hex(12)
                 JOBS[key] = dict(state="working", updated=now)
+        if reuse:
+            self.json(200, dict(job=reuse, cached=True))
+            return
         if not key:
             self.json(429, dict(message="Es laeuft schon eine Umwandlung. Bitte kurz warten."))
             return
