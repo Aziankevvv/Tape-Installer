@@ -9,7 +9,10 @@ local function fail(msg) error(msg, 0) end
 local function help()
   print("tape_swap config KISTE LAUFWERK")
   print("tape_swap check | list | eject")
-  print("tape_swap SLOT")
+  print("tape_swap SLOT [48|96]")
+  print("tape_swap playlist [48|96] [once]")
+  print("tape_swap shuffle [48|96] [once]")
+  print('tape_swap timing "Kassettenlabel" MM:SS [48|96]')
   print("tape_swap       (Auswahlmenue)")
   print("tape_swap lights SEITE [BPM] | lights off")
 end
@@ -151,6 +154,156 @@ local function startLights(driveName, drive)
   if not ok or not tab then print("Licht-Tab konnte nicht gestartet werden.") end
 end
 
+-- DFPWM has no embedded end-of-song or sample-rate metadata. A saved timing
+-- is keyed by the exact cassette label, not a mutable chest slot.
+local timingPath = "/tape_swap_timing.cfg"
+local function parseRate(v)
+  local n = tonumber(v)
+  if n == 48 or n == 96 then return n end
+end
+local function readTimings()
+  local f = fs.open(timingPath, "r")
+  if not f then return {} end
+  local raw = f.readAll(); f.close()
+  local ok, t = pcall(textutils.unserialize, raw)
+  if ok and type(t) == "table" then return t end
+  fail("Timing-Datei ungueltig: " .. timingPath)
+end
+local function parseDuration(v)
+  if type(v) ~= "string" then return nil end
+  local a,b = v:match("^(%d+):(%d%d)$")
+  if a and tonumber(b) < 60 then
+    local seconds=tonumber(a)*60+tonumber(b)
+    if seconds > 0 and seconds <= 128*60 then return seconds end
+  end
+end
+local function trackInfo(drive, defaultRate, timings)
+  local label = tapeName(drive)
+  local entry = timings[label]
+  local rate, duration
+  if type(entry) == "table" then
+    rate = parseRate(entry.rate)
+    if type(entry.seconds) == "number" and entry.seconds>0 and entry.seconds<=7680 then duration=entry.seconds end
+  end
+  rate = rate or parseRate(label:match("%[(%d+)k[Hh]?[Zz]?%]")) or defaultRate
+  duration = duration or parseDuration(label:match("%[(%d+:%d%d)%]"))
+  local bytesPerSecond = rate*125
+  if duration then duration = math.min(duration,drive.getSize()/bytesPerSecond) end
+  return label,rate,duration,bytesPerSecond
+end
+local function returnTape(chest, drive, driveName, preferred)
+  if not drive.isReady() then return nil end
+  local items = chest.list()
+  local slot = preferred
+  if slot then
+    if items[slot] then fail("Rueckgabe-Slot "..slot.." belegt. Kassette bleibt im Laufwerk.") end
+  else
+    for i=1,chest.size() do if not items[i] then slot=i; break end end
+    if not slot then fail("Lass mindestens einen freien Slot in der Crystal Chest.") end
+  end
+  drive.stop()
+  local ok, count = pcall(chest.pullItems, driveName, 1, 1, slot)
+  if not ok or count ~= 1 or drive.isReady() or not cassette(chest.list()[slot]) then
+    fail("Auswurf unsicher. Bitte Laufwerk und Kisten-Slot "..slot.." pruefen. Kein erneuter Transfer.")
+  end
+  print("Kassette zurueck in Slot "..slot..".")
+  return slot
+end
+local function loadTape(chest, drive, driveName, slot, parked)
+  if drive.isReady() then fail("Laufwerk ist nicht leer.") end
+  if not cassette(chest.list()[slot]) then fail("Keine Kassette in Slot "..slot..".") end
+  local ok, count = pcall(chest.pushItems, driveName, slot, 1, 1)
+  if not ok or count ~= 1 then
+    local rolledBack = false
+    if parked and ok and count==0 and not drive.isReady() and cassette(chest.list()[parked]) then
+      local returned,moved=pcall(chest.pushItems,driveName,parked,1,1)
+      rolledBack=returned and moved==1 and drive.isReady()
+    end
+    fail("Einlegen fehlgeschlagen."..(rolledBack and " Alte Kassette wieder eingelegt." or " Kiste und Laufwerk pruefen."))
+  end
+  if not drive.isReady() or chest.list()[slot] then
+    fail("Transfer gemeldet, aber Inventar unklar. Bitte Kiste und Laufwerk pruefen.")
+  end
+end
+local function playTape(drive, defaultRate, timings)
+  if type(drive.setSpeed) ~= "function" then fail("Tape Drive: setSpeed fehlt.") end
+  local label,rate,duration,bps = trackInfo(drive,defaultRate,timings)
+  drive.seek(-drive.getSize())
+  if drive.setSpeed(rate/48)==false then fail("Wiedergabegeschwindigkeit konnte nicht gesetzt werden.") end
+  if drive.play()==false then fail("Wiedergabe nicht gestartet. Taste am Laufwerk pruefen.") end
+  print("Spielt: "..label.." ("..rate.." kHz)")
+  return label,duration,bps
+end
+local function listen(drive,label,duration,bps)
+  local started=os.clock()
+  local endSeen=nil
+  while true do
+    if not drive.isReady() or tapeName(drive)~=label then fail("Kassette wurde waehrend Wiedergabe geaendert.") end
+    local now=os.clock()
+    local state=tostring(drive.getState()):upper()
+    local ending=drive.isEnd()
+    local position=type(drive.getPosition)=="function" and drive.getPosition() or nil
+    if duration and ((type(position)=="number" and position>=math.floor(duration*bps)) or
+      (type(position)~="number" and now-started>=duration)) then return "next" end
+    if ending then
+      endSeen=endSeen or now
+      if state~="PLAYING" or now-endSeen>=0.35 then return "next" end
+    else
+      endSeen=nil
+      if state~="PLAYING" and now-started>0.75 then return "quit" end
+    end
+    local timer=os.startTimer(0.25)
+    while true do
+      local event,value=os.pullEventRaw()
+      if event=="terminate" or (event=="char" and value:lower()=="q") then return "quit" end
+      if event=="char" and value:lower()=="n" then return "next" end
+      if event=="timer" and value==timer then break end
+    end
+  end
+end
+local function playlist(chest,drive,chestName,driveName,shuffle,rate,once,timings)
+  for _,method in ipairs({"getState","isEnd","setSpeed"}) do
+    if type(drive[method])~="function" then fail("Playlist braucht Tape-Drive-Methode: "..method) end
+  end
+  print((shuffle and "Shuffle" or "Playlist").." | "..rate.." kHz Standard | N = Next, Q = Stop")
+  print("Kiste und Laufwerk waehrend der Wiedergabe nicht manuell bedienen.")
+  if drive.isReady() then returnTape(chest,drive,driveName) end
+  local last
+  local side=getLightConfig()
+  local ok,err=pcall(function()
+    local lightsStarted=false
+    repeat
+      local list,slots=chest.list(),{}
+      for i=1,chest.size() do if cassette(list[i]) then slots[#slots+1]=i end end
+      if #slots==0 then print("Keine Kassetten in der Crystal Chest."); return end
+      if shuffle then
+        for i=#slots,2,-1 do local j=math.random(i); slots[i],slots[j]=slots[j],slots[i] end
+        if #slots>1 and slots[1]==last then slots[1],slots[2]=slots[2],slots[1] end
+      end
+      for i,slot in ipairs(slots) do
+        print(("%d/%d | Slot %d"):format(i,#slots,slot))
+        loadTape(chest,drive,driveName,slot)
+        local label,duration,bps=playTape(drive,rate,timings)
+        if not duration then print("Keine Titellaenge bekannt: spielt bis Bandende (N zum Ueberspringen).") end
+        if not lightsStarted then startLights(driveName,drive); lightsStarted=true end
+        local action=listen(drive,label,duration,bps)
+        -- Return to the *same* slot, keeping ordered playlists stable.
+        -- A changed or occupied slot stops the queue without guessing.
+        returnTape(chest,drive,driveName,slot)
+        last=slot
+        if action=="quit" then print("Playlist gestoppt."); return end
+      end
+    until once
+    print("Playlist fertig.")
+  end)
+  if side then stopLights(side) end
+  if not ok then
+    -- Keep uncertain inventory transfers untouched, but stop playback.
+    pcall(drive.stop)
+    fail(err)
+  end
+end
+
 local function main()
   if command == "_lights" then
     watchLights(args[2], tonumber(args[3]), args[4])
@@ -211,54 +364,47 @@ local function main()
     local listing = table.concat(lines, "\n")
     if textutils and textutils.pagedPrint then textutils.pagedPrint(listing) else print(listing) end
     if command == "list" then return end
-    write("Kisten-Slot | eject | Enter = Ende: ")
+    write("Kisten-Slot | playlist | shuffle | eject | Enter = Ende: ")
     command = (read() or ""):match("^%s*(.-)%s*$")
     if command == "" then return end
   end
-  local eject = command == "eject"
-  local slot = tonumber(command)
-  local size = chest.size()
-  local items = chest.list()
-  if not eject then
-    if not slot or slot < 1 or slot > size or slot % 1 ~= 0 then
-      return fail("Ungueltiger Kisten-Slot. Siehe tape_swap list.")
+  if command == "timing" then
+    local label,seconds,rate=args[2],parseDuration(args[3]),parseRate(args[4] or "96")
+    if not label or label=="" or not seconds or not rate then
+      fail('Beispiel: tape_swap timing "Song Name" 3:45 96')
     end
-    if not cassette(items[slot]) then return fail("In dem Slot liegt keine Computronics-Kassette.") end
-  end
-  local parked
-  if drive.isReady() then
-    for i = 1, size do if items[i] == nil then parked = i; break end end
-    if not parked then return fail("Lass mindestens einen freien Slot in der Crystal Chest.") end
-    drive.stop()
-    local ok, count = pcall(chest.pullItems, driveName, 1, 1, parked)
-    if not ok or count ~= 1 then
-      return fail("Auswurf fehlgeschlagen. Laufwerk und Kisten-Slot " .. parked ..
-        " pruefen." .. (not ok and (" " .. tostring(count)) or ""))
-    end
-    if drive.isReady() then return fail("Laufwerk meldet weiterhin eine Kassette. Bitte Inventare pruefen.") end
-    print("Alte Kassette zurueck in Slot " .. parked .. ".")
-  elseif eject then
-    print("Das Laufwerk ist schon leer.")
+    local timings=readTimings()
+    timings[label]={seconds=seconds,rate=rate}
+    local f=assert(fs.open(timingPath,"w")); f.write(textutils.serialize(timings)); f.close()
+    print("Gespeichert: "..label.." | "..args[3].." | "..rate.." kHz")
     return
   end
-  if eject then return end
-  local ok, count = pcall(chest.pushItems, driveName, slot, 1, 1)
-  if not ok or count ~= 1 then
-    local rolledBack = false
-    -- Only roll back a confirmed no-op. On an exception, don't guess where the item is.
-    if parked and ok and count == 0 and not drive.isReady() then
-      local returned, moved = pcall(chest.pushItems, driveName, parked, 1, 1)
-      rolledBack = returned and moved == 1 and drive.isReady()
+  if command=="playlist" or command=="shuffle" then
+    local rate,once=96,false
+    for i=2,#args do
+      if args[i]=="once" then once=true
+      elseif parseRate(args[i]) then rate=parseRate(args[i])
+      else fail("Erlaubt: 48, 96, once") end
     end
-    return fail("Einlegen fehlgeschlagen." ..
-      (rolledBack and " Alte Kassette wieder eingelegt." or " Kiste und Laufwerk pruefen.") ..
-      (not ok and (" " .. tostring(count)) or ""))
+    return playlist(chest,drive,chestName,driveName,command=="shuffle",rate,once,readTimings())
   end
-  if not drive.isReady() then return fail("Transfer gemeldet, aber das Laufwerk ist nicht bereit. Bitte nachsehen.") end
-  drive.seek(-drive.getSize())
-  if drive.play() == false then return fail("Kassette eingelegt, Wiedergabe nicht gestartet. Taste am Laufwerk pruefen.") end
-  print("Spielt: " .. tapeName(drive))
-  startLights(driveName, drive)
+  local eject=command=="eject"
+  local slot=tonumber(command)
+  local rate=parseRate(args[2] or "96")
+  if not eject then
+    if not rate then fail("Samplerate muss 48 oder 96 sein.") end
+    if not slot or slot<1 or slot>chest.size() or slot%1~=0 then fail("Ungueltiger Kisten-Slot. Siehe tape_swap list.") end
+    if not cassette(chest.list()[slot]) then fail("In dem Slot liegt keine Computronics-Kassette.") end
+  end
+  local timings=not eject and readTimings() or nil
+  local parked=returnTape(chest,drive,driveName)
+  if eject then
+    if not parked then print("Das Laufwerk ist schon leer.") end
+    return
+  end
+  loadTape(chest,drive,driveName,slot,parked)
+  playTape(drive,rate,timings)
+  startLights(driveName,drive)
 end
 local ok, message = pcall(main)
 if not ok then
