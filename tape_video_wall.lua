@@ -1025,7 +1025,9 @@ local function main(args)
                 fail("Monitor zu klein: " .. w .. "x" .. h .. " Textfelder. Brauche mindestens " .. cols .. "x" .. rows .. ".")
             end
             local x,y = math.floor((w-cols)/2)+1, math.floor((h-rows)/2)+1
-            local currentPart, bufferError, palettePart = 1, nil, nil
+            -- TAPE_FRAME_SKIP_V1: the audio playback clock never waits for video.
+            local currentPart, palettePart = 1, nil
+            local stalledSince, skippedFrames = nil, 0
             local activePalette, savedRows = {}, {}
             local function applyColor(i,rgb)
                 if activePalette[i] ~= rgb then
@@ -1035,11 +1037,24 @@ local function main(args)
             end
             local function draw(frame)
                 local part = math.floor((frame - 1) / partFrames) + 1
-                local pic = buffer[part]
-                if not pic then fail(bufferError or ("Keine Videodaten fuer Abschnitt " .. part .. ". Tunnel pruefen.")) end
+                -- Advance even if this part has not arrived, so the downloader
+                -- can abandon expired parts instead of chasing old frames.
                 if part > currentPart then
                     for n=currentPart,part-1 do buffer[n] = nil end
                     currentPart = part
+                end
+                local pic = buffer[part]
+                if not pic then
+                    if not stalledSince then
+                        stalledSince=frame
+                        print("Bildpuffer kurz leer. Ton laeuft weiter.")
+                    end
+                    return false
+                end
+                if stalledSince then
+                    skippedFrames=skippedFrames+math.max(0,frame-stalledSince)
+                    stalledSince=nil
+                    print("Bild wieder synchron.")
                 end
                 if part ~= palettePart then
                     for n=0,15 do
@@ -1058,6 +1073,7 @@ local function main(args)
                         savedRows[r]=line
                     end
                 end
+                return true
             end
             if remoteSession then remoteSession.phase,remoteSession.audio="writing",0 end
             local programmed,lastPercent=0,-10
@@ -1149,22 +1165,37 @@ local function main(args)
                         fail("Tonlaufwerk hat zu frueh gestoppt: "..c.d.name)
                     end
                     local frame = math.min(state.frames,math.floor((os.clock()-start)*fps+0.000001)+1)
-                    if last ~= frame then draw(frame); last = frame end
+                    if last ~= frame and draw(frame) then last = frame end
                     sleep(0.05)
                 end
+                if stalledSince then
+                    skippedFrames=skippedFrames+math.max(0,state.frames-stalledSince+1)
+                end
+                if skippedFrames>0 then print("Verspaetete Videoframes uebersprungen: "..skippedFrames) end
                 finished = true
             end
             local function prefetch()
-                for n=preloaded+1,totalParts do
-                    while n > currentPart + lookahead do sleep(0.15) end
-                    for attempt=1,3 do
-                        local ok, result = pcall(fetchPart,n)
-                        if ok then buffer[n]=result; bufferError=nil; break end
-                        if tostring(result):find("Terminated",1,true) then error(result,0) end
-                        bufferError = "Video-Nachladen fehlgeschlagen: " .. tostring(result)
-                        sleep(0.5)
+                local n=preloaded+1
+                while n<=totalParts do
+                    n=math.max(n,currentPart)
+                    while n>currentPart+lookahead do
+                        sleep(0.1)
+                        n=math.max(n,currentPart)
                     end
-                    if not buffer[n] then break end
+                    for attempt=1,3 do
+                        if n<currentPart then break end
+                        local ok, result = pcall(fetchPart,n)
+                        if ok then
+                            if n>=currentPart then buffer[n]=result end
+                            break
+                        end
+                        if tostring(result):find("Terminated",1,true) then error(result,0) end
+                        if n<currentPart then break end
+                        if attempt<3 then sleep(0.25) end
+                    end
+                    -- Never stop the whole downloader because one part failed.
+                    -- Skip past elapsed parts and keep prefetching newer ones.
+                    n=math.max(n+1,currentPart)
                 end
                 while true do sleep(1) end
             end
