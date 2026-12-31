@@ -934,9 +934,16 @@ local function main(args)
         local rowSize, frameSize = cols * 3, cols * rows * 3
         local partFrames = state.video_part_frames
         local totalParts = math.ceil(state.frames / partFrames)
+        -- TAPE_PARALLEL_BUFFER_V2: bounded queue of independently fetched future parts.
+        local readers=(wallFps==20) and 4 or 1
         local lookahead=wallFps and 5 or (hq and 5 or 2)
+        if readers>1 then
+            local partBytes=prefix+partFrames*frameSize
+            lookahead=math.max(5,math.min(12,math.floor((8*1024*1024)/partBytes)))
+        end
         local preloaded=math.min(lookahead,totalParts)
         local buffer = {}
+        local inFlight, retryAfter = {}, {}
         local function fetchPart(part)
             local amount = math.min(partFrames, state.frames-(part-1)*partFrames)
             local data = request(base,key,path .. "/video/" .. part,nil,true)
@@ -966,7 +973,31 @@ local function main(args)
             fail("Tonabschnitt " .. p .. " konnte nicht geladen werden: " .. lastError)
         end
         print("Puffere den Videoanfang und pruefe den ersten Tonabschnitt ...")
-        for p=1,preloaded do buffer[p] = fetchPart(p) end
+        -- Parallel initial fill also avoids waiting for each HTTPS round trip.
+        local nextInitial, initialFailed=1,false
+        local function fillInitial()
+            while nextInitial<=preloaded do
+                local n=nextInitial
+                nextInitial=nextInitial+1
+                local lastError
+                for attempt=1,3 do
+                    local ok,data=pcall(fetchPart,n)
+                    if ok then buffer[n]=data; break end
+                    if tostring(data):find("Terminated",1,true) then error(data,0) end
+                    lastError=tostring(data)
+                    if attempt<3 then sleep(0.25) end
+                end
+                if not buffer[n] then
+                    if n==1 then fail("Videoanfang nicht verfuegbar: "..lastError) end
+                    initialFailed=true
+                end
+            end
+        end
+        if readers>1 then
+            local loaders={}
+            for i=1,math.min(readers,preloaded) do loaders[i]=fillInitial end
+            parallel.waitForAll(table.unpack(loaders))
+        else fillInitial() end
         local cachedPart, partData = 1,getAudio(1)
         local function readAudio(offset,max)
             local p=math.floor(offset/state.audio_part_bytes)+1
@@ -1040,7 +1071,10 @@ local function main(args)
                 -- Advance even if this part has not arrived, so the downloader
                 -- can abandon expired parts instead of chasing old frames.
                 if part > currentPart then
-                    for n=currentPart,part-1 do buffer[n] = nil end
+                    for n=currentPart,part-1 do
+                        buffer[n]=nil
+                        retryAfter[n]=nil
+                    end
                     currentPart = part
                 end
                 local pic = buffer[part]
@@ -1175,27 +1209,37 @@ local function main(args)
                 finished = true
             end
             local function prefetch()
-                local n=preloaded+1
-                while n<=totalParts do
-                    n=math.max(n,currentPart)
-                    while n>currentPart+lookahead do
+                while not finished do
+                    local limit=math.min(totalParts,currentPart+lookahead)
+                    local function available(n)
+                        return not buffer[n] and not inFlight[n] and (retryAfter[n] or 0)<=os.clock()
+                    end
+                    local n
+                    -- On underrun, prioritize upcoming parts. Other readers can
+                    -- still recover the current part if the future is covered.
+                    local first=stalledSince and currentPart+1 or currentPart
+                    for candidate=first,limit do
+                        if available(candidate) then n=candidate; break end
+                    end
+                    if not n and currentPart<=limit and available(currentPart) then n=currentPart end
+                    if not n then
                         sleep(0.1)
-                        n=math.max(n,currentPart)
-                    end
-                    for attempt=1,3 do
-                        if n<currentPart then break end
-                        local ok, result = pcall(fetchPart,n)
-                        if ok then
-                            if n>=currentPart then buffer[n]=result end
-                            break
+                    else
+                        -- Reserve before yielding to HTTP: never duplicate URL requests.
+                        inFlight[n]=true
+                        local ok,result=pcall(fetchPart,n)
+                        inFlight[n]=nil
+                        if not ok and tostring(result):find("Terminated",1,true) then error(result,0) end
+                        if n>=currentPart then
+                            if ok then
+                                buffer[n]=result
+                                retryAfter[n]=nil
+                            else
+                                -- A slow/broken chunk cannot block subsequent chunks.
+                                retryAfter[n]=os.clock()+0.5
+                            end
                         end
-                        if tostring(result):find("Terminated",1,true) then error(result,0) end
-                        if n<currentPart then break end
-                        if attempt<3 then sleep(0.25) end
                     end
-                    -- Never stop the whole downloader because one part failed.
-                    -- Skip past elapsed parts and keep prefetching newer ones.
-                    n=math.max(n+1,currentPart)
                 end
                 while true do sleep(1) end
             end
@@ -1210,10 +1254,12 @@ local function main(args)
                 end
                 while true do sleep(1) end
             end
-            if nextEntry and totalParts > preloaded then parallel.waitForAny(playback,prefetch,stageNext)
-            elseif nextEntry then parallel.waitForAny(playback,stageNext)
-            elseif totalParts > preloaded then parallel.waitForAny(playback,prefetch)
-            else playback() end
+            local tasks={playback}
+            if totalParts>preloaded or initialFailed then
+                for i=1,readers do tasks[#tasks+1]=prefetch end
+            end
+            if nextEntry then tasks[#tasks+1]=stageNext end
+            if #tasks>1 then parallel.waitForAny(table.unpack(tasks)) else playback() end
         end)
         local didWrite=false
         for _,c in ipairs(clips) do

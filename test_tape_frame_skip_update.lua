@@ -4,7 +4,8 @@ end
 -- Baseline: git show 917d04b6a39fbe311ee90b0e33043c018e805fb6:tape_video_wall.lua > before.lua
 -- Run: lua test_tape_frame_skip_update.lua tape_domain_update.lua before.lua
 local old=read(arg[2] or "before/tape_video_wall.lua")
-local updated=read("tape_video_wall.lua")
+-- Expected V1: git show 89577a94140dd83520e3232d0cde830cfc7d7a16:tape_video_wall.lua > v1.lua
+local updated=read(arg[3] or "before/v1.lua")
 local setup=assert(loadfile("tape_frame_skip_update.lua"))
 local domain=arg[1] and assert(loadfile(arg[1])) or nil
 local files,failMove
